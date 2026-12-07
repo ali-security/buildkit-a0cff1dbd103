@@ -9,28 +9,25 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated test names to run instead of the full suite'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.25"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   DESTDIR: "./bin"
+  # seal: docker actions upload gzip build records that are not zip artifacts
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +72,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -112,6 +110,10 @@ jobs:
             worker: containerd
             pkg: ./...
             skip-integration-tests: 1
+          # seal: macOS unit-test leg (integration tests need a Linux/Windows buildkitd worker)
+          - os: macos-latest
+            pkg: ./...
+            skip-integration-tests: 1
     steps:
       -
         name: Prepare
@@ -127,6 +129,9 @@ jobs:
           fi
           if [ -n "${{ matrix.worker }}" ]; then
             testFlags="${testFlags} --run=TestIntegration/$testSliceOffset.*/worker=${{ matrix.worker }}"
+          fi
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${testFlags} --run=^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))(/|$)"
           fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
         shell: bash
@@ -144,12 +149,30 @@ jobs:
           cache: false
       -
         name: Download artifacts
+        if: runner.os == 'Windows'
         uses: actions/download-artifact@v5
         with:
           name: buildkit-windows-amd64
           path: ${{ github.workspace }}\bin
       -
+        name: Install gotestsum
+        if: runner.os == 'macOS'
+        run: |
+          go install gotest.tools/gotestsum@v1.9.0
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+      -
+        # seal: these packages need bind mounts, snapshot diff-apply, the umask-git reexec helper
+        # or a containerd worker + registry mirror, which buildkit implements only for
+        # Linux/Windows ("not implemented" / "diffApply not yet supported on darwin"); they run
+        # in buildkit.yml's Linux legs
+        name: Exclude Linux-only packages on macOS
+        if: runner.os == 'macOS'
+        run: |
+          echo "Excluded on macOS: cache cache/contenthash source/http source/git worker/containerd"
+          echo "TESTPKG=$(go list -mod=vendor ./... | grep -v -E '/buildkit/(cache|cache/contenthash|source/http|source/git|worker/containerd)$' | tr '\n' ' ')" >> $GITHUB_ENV
+      -
         name: Add bin folder to Path
+        if: runner.os == 'Windows'
         run: |
           echo "${{ github.workspace }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       -
@@ -170,7 +193,8 @@ jobs:
         shell: bash
       -
         name: Send to Codecov
-        if: always()
+        # seal: needs the upstream CODECOV_TOKEN secret; disabled on the fork
+        if: false
         uses: codecov/codecov-action@v5
         with:
           directory: ./bin/testreports
@@ -199,6 +223,7 @@ jobs:
 
   test-freebsd-amd64:
     runs-on: ubuntu-22.04
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -233,6 +258,11 @@ jobs:
           sudo apt-get install -y libvirt-dev libvirt-daemon libvirt-daemon-system vagrant vagrant-libvirt ruby-libvirt
           sudo systemctl enable --now libvirtd
           sudo chmod a+rw /var/run/libvirt/libvirt-sock
+          # seal: fog-core 2.7.0 / fog-json 1.5.0 need newer excon/json than vagrant embeds; pin the
+          # fog gems to their releases from before buildkit v0.25.1
+          vagrant plugin install fog-core --plugin-version 2.6.0
+          vagrant plugin install fog-json --plugin-version 1.2.0
+          vagrant plugin install fog-libvirt --plugin-version 0.13.2
           vagrant plugin install vagrant-libvirt
           vagrant --version
       -
@@ -262,6 +292,7 @@ jobs:
   sandbox-build:
     if: ${{ github.repository == 'moby/buildkit' }}
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
